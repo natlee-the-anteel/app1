@@ -1,30 +1,72 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
 import 'package:imu_monitor/main.dart';
+import 'package:imu_monitor/sensor_service.dart';
+
+/// Lets a test push readings into the dashboard without Bluetooth or USB.
+class _FakeSensorService implements SensorService {
+  final readings = StreamController<IMUData>.broadcast(sync: true);
+
+  @override
+  Stream<IMUData> get stream => readings.stream;
+
+  @override
+  Stream<String> get statusStream => const Stream.empty();
+
+  @override
+  String get status => 'Fake sensor';
+
+  @override
+  void start() {}
+
+  @override
+  void stop() {}
+}
+
+IMUData _reading({required double highGZ}) => IMUData(
+  ax: 0,
+  ay: 0,
+  az: 9.81,
+  gx: 0,
+  gy: 0,
+  gz: 0,
+  hax: 0,
+  hay: 0,
+  haz: highGZ,
+);
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  const warning = 'Possible concussion detected!';
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+  testWidgets(
+    'warns above 50 g of High-G and keeps the warning until dismissed',
+    (tester) async {
+      final service = _FakeSensorService();
+      addTearDown(service.readings.close);
+      await tester.pumpWidget(
+        MaterialApp(home: DashboardScreen(sensorService: service)),
+      );
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+      // Exactly 50 g is not "greater than 50 g".
+      service.readings.add(_reading(highGZ: 50));
+      await tester.pump();
+      expect(find.text(warning), findsNothing);
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
-  });
+      service.readings.add(_reading(highGZ: 62.5));
+      await tester.pump();
+      expect(find.text(warning), findsOneWidget);
+      expect(find.textContaining('62.5 g'), findsOneWidget);
+
+      // The impact is over, but the warning stays on screen.
+      service.readings.add(_reading(highGZ: 1));
+      await tester.pump();
+      expect(find.text(warning), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.pump();
+      expect(find.text(warning), findsNothing);
+    },
+  );
 }
