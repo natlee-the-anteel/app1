@@ -1,13 +1,17 @@
 // ESP32 firmware for the IMU Monitor app.
 //
-// Reads the LSM6DSV320X over SPI and sends one Bluetooth LE notification per
-// reading in the format the app expects:
+// Reads the LSM6DSV320X over SPI and sends every reading two ways, so the app
+// works in either connection mode:
 //
-//   ax,ay,az,gx,gy,gz,hax,hay,haz
+//   Bluetooth LE: one notification per reading,
+//     ax,ay,az,gx,gy,gz,hax,hay,haz
+//     (low-g in m/s^2, gyro in degrees/second, high-g in g)
 //
-// Low-g acceleration in m/s^2, gyroscope in degrees/second, high-g
-// acceleration in g. The high-g values are the strongest sample since the
-// previous notification, so short impacts are not missed between sends.
+//   USB serial at 115200: one text line per reading,
+//     LowG [g] X:.. Y:.. Z:.. | HighG [g] X:.. Y:.. Z:.. | Gyro [dps] X:.. Y:.. Z:..
+//
+// The high-g values are the strongest sample since the previous reading, so
+// short impacts are not missed between sends.
 
 #include <SPI.h>
 #include <math.h>
@@ -16,8 +20,13 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 
-// Set to 1 to print every reading to Serial Monitor (leave 0 on battery).
-#define DEBUG_SERIAL 0
+// The board's built-in USB port (ESP32-C3/S3/C6). Using it by name makes the
+// USB output work whatever "USB CDC On Boot" is set to in Arduino IDE: the
+// core only creates this object itself when that setting is Enabled.
+#if !ARDUINO_USB_CDC_ON_BOOT
+HWCDC HWCDCSerial;
+#endif
+#define USB_SERIAL HWCDCSerial
 
 // ---------- Bluetooth (must match BleSensorService in the app) ----------
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
@@ -82,18 +91,19 @@ int16_t toInt16(uint8_t lowByte, uint8_t highByte) {
   return (int16_t)((highByte << 8) | lowByte);
 }
 
-void setupSensor() {
+bool sensorReady = false;
+uint8_t lastWhoAmI = 0;
+
+void setupSensorBus() {
   pinMode(CS_PIN, OUTPUT);
   digitalWrite(CS_PIN, HIGH);
   SPI.begin(4, 5, 6, CS_PIN);  // SCK=4, MISO=5, MOSI=6, CS=7
+}
 
-  uint8_t id = readRegister(WHO_AM_I);
-  Serial.print("WHO_AM_I = 0x");
-  Serial.println(id, HEX);
-  if (id != 0x73) {
-    Serial.println("Sensor not detected! Check wiring.");
-    while (1) delay(1000);
-  }
+// Returns false when the sensor does not answer, so the caller can retry.
+bool setupSensor() {
+  lastWhoAmI = readRegister(WHO_AM_I);
+  if (lastWhoAmI != 0x73) return false;
 
   writeRegister(CTRL3, 0x44);        // BDU + auto-increment
   writeRegister(CTRL8, 0x00);        // low-g accel +/-2 g
@@ -103,7 +113,31 @@ void setupSensor() {
   writeRegister(CTRL2_XL_HG, 0x00);  // high-g self-test off
   writeRegister(CTRL1_XL_HG, 0xA4);  // high-g on, 960 Hz, +/-320 g
   delay(100);
-  Serial.println("Sensor configured.");
+  USB_SERIAL.println("Sensor configured.");
+  return true;
+}
+
+// Retries the sensor once a second and tells the app what is wrong, so a
+// loose sensor wire shows up as a message instead of a board that never
+// appears over Bluetooth.
+void retrySensor() {
+  static uint32_t lastTry = 0;
+  if (millis() - lastTry < 1000) return;
+  lastTry = millis();
+
+  sensorReady = setupSensor();
+  if (sensorReady) return;
+
+  // 0x00 or 0xFF usually means no answer at all (wiring or power).
+  char msg[64];
+  int len = snprintf(msg, sizeof(msg),
+                     "Sensor not detected (WHO_AM_I=0x%02X, expected 0x73)",
+                     lastWhoAmI);
+  USB_SERIAL.println(msg);
+  if (deviceConnected) {
+    imuChar->setValue((uint8_t*)msg, len);
+    imuChar->notify();
+  }
 }
 
 // Low-g acceleration in m/s^2, gyroscope in degrees/second.
@@ -145,13 +179,32 @@ void trackHighGPeak() {
   }
 }
 
+// Sends one reading over USB in the text format the app's USB serial mode
+// reads: low-g and high-g in g, gyro in degrees/second.
+void sendOverUsb(float ax, float ay, float az,
+                 float gx, float gy, float gz) {
+  char line[160];
+  int len = snprintf(
+      line, sizeof(line),
+      "LowG [g] X:%.3f Y:%.3f Z:%.3f | HighG [g] X:%.2f Y:%.2f Z:%.2f | "
+      "Gyro [dps] X:%.1f Y:%.1f Z:%.1f\n",
+      ax / STANDARD_GRAVITY, ay / STANDARD_GRAVITY, az / STANDARD_GRAVITY,
+      peakHx, peakHy, peakHz, gx, gy, gz);
+  // Send whole lines only. When nothing is reading the USB port the buffer
+  // fills up and lines are skipped, so the loop (and Bluetooth) never stalls.
+  if (USB_SERIAL.availableForWrite() >= len) {
+    USB_SERIAL.write((const uint8_t*)line, len);
+  }
+}
+
 // ---------- Setup ----------
 void setup() {
-  Serial.begin(115200);
-  delay(2000);
+  USB_SERIAL.setTxBufferSize(1024);
+  USB_SERIAL.begin(115200);
+  USB_SERIAL.setTxTimeoutMs(0);  // never wait on USB: skip output instead
 
-  setupSensor();
-
+  // Bluetooth starts first so the board is always visible to the app, even
+  // when the sensor is not answering.
   BLEDevice::init("ESP32");  // short name so the 128-bit UUID fits in the ad
   BLEDevice::setMTU(185);    // room for the 9-value record (~70 bytes)
   BLEServer* server = BLEDevice::createServer();
@@ -169,40 +222,46 @@ void setup() {
   adv->setScanResponse(false);
   adv->setMinPreferred(0x0);
   BLEDevice::startAdvertising();
-  Serial.println("Advertising - open the app to connect.");
+  USB_SERIAL.println("Advertising - open the app to connect.");
+
+  setupSensorBus();
+  sensorReady = setupSensor();
 }
 
 // ---------- Main loop ----------
 void loop() {
   static uint32_t lastSend = 0;
 
-  trackHighGPeak();
+  if (!sensorReady) {
+    retrySensor();
+  } else {
+    trackHighGPeak();
+  }
 
-  if (deviceConnected && millis() - lastSend >= SEND_INTERVAL_MS) {
+  if (sensorReady && millis() - lastSend >= SEND_INTERVAL_MS) {
     lastSend = millis();
 
     float ax, ay, az, gx, gy, gz;
     readImu(ax, ay, az, gx, gy, gz);
 
-    // ax,ay,az (m/s^2), gx,gy,gz (dps), hax,hay,haz (g)
-    char buf[96];
-    int len = snprintf(buf, sizeof(buf),
-                       "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f",
-                       ax, ay, az, gx, gy, gz, peakHx, peakHy, peakHz);
-    imuChar->setValue((uint8_t*)buf, len);
-    imuChar->notify();
+    if (deviceConnected) {
+      // ax,ay,az (m/s^2), gx,gy,gz (dps), hax,hay,haz (g)
+      char buf[96];
+      int len = snprintf(buf, sizeof(buf),
+                         "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f",
+                         ax, ay, az, gx, gy, gz, peakHx, peakHy, peakHz);
+      imuChar->setValue((uint8_t*)buf, len);
+      imuChar->notify();
+    }
+    sendOverUsb(ax, ay, az, gx, gy, gz);
     peakMag2 = -1;  // start a new peak window
-
-#if DEBUG_SERIAL
-    Serial.println(buf);
-#endif
   }
 
   // Start advertising again after the app disconnects so it can reconnect.
   if (!deviceConnected && wasConnected) {
     delay(500);
     BLEDevice::startAdvertising();
-    Serial.println("Disconnected - advertising again.");
+    USB_SERIAL.println("Disconnected - advertising again.");
   }
   wasConnected = deviceConnected;
 }
