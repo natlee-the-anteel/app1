@@ -22,7 +22,10 @@ class IMUApp extends StatelessWidget {
 }
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  const DashboardScreen({super.key, this.sensorService});
+
+  /// Replaces the Bluetooth/USB sensor connection. Used by tests.
+  final SensorService? sensorService;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -38,6 +41,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _sampleCount = 0;
   static const _historyDuration = Duration(seconds: 10);
 
+  /// High-G acceleration, in g, above which the concussion warning appears.
+  static const _concussionThresholdG = 50.0;
+
+  // Strongest impact over the threshold since the warning was last dismissed.
+  // An impact lasts milliseconds, so the warning stays until dismissed.
+  double? _impactPeakG;
+  DateTime? _impactTime;
+
   @override
   void initState() {
     super.initState();
@@ -47,10 +58,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   SensorService _createSensorService() {
-    return switch (_connectionMode) {
-      _ConnectionMode.ble => BleSensorService(),
-      _ConnectionMode.usb => RealSensorService('', baudRate: 115200),
-    };
+    return widget.sensorService ??
+        switch (_connectionMode) {
+          _ConnectionMode.ble => BleSensorService(),
+          _ConnectionMode.usb => RealSensorService('', baudRate: 115200),
+        };
   }
 
   void _listenForReadings() {
@@ -58,6 +70,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final now = DateTime.now();
       if (!mounted) return;
       setState(() {
+        final highG = data.highGMagnitude;
+        if (highG != null &&
+            highG > _concussionThresholdG &&
+            highG > (_impactPeakG ?? 0)) {
+          _impactPeakG = highG;
+          _impactTime = now;
+        }
         _sampleCount++;
         _readings.add(_TimedReading(now, data));
         _readings.removeWhere(
@@ -118,6 +137,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
       body: Column(
         children: [
+          if (_impactPeakG != null) _buildConcussionWarning(context),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
             child: StreamBuilder<String>(
@@ -190,6 +210,55 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildConcussionWarning(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      child: Card(
+        color: scheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: scheme.onErrorContainer),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Possible concussion detected!',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        color: scheme.onErrorContainer,
+                      ),
+                    ),
+                    Text(
+                      'High-G impact of ${_impactPeakG!.toStringAsFixed(1)} g '
+                      'at ${_formatTime(_impactTime!)} '
+                      '(warning level: '
+                      '${_concussionThresholdG.toStringAsFixed(0)} g)',
+                      style: TextStyle(color: scheme.onErrorContainer),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Dismiss',
+                icon: Icon(Icons.close, color: scheme.onErrorContainer),
+                onPressed: () => setState(() {
+                  _impactPeakG = null;
+                  _impactTime = null;
+                }),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

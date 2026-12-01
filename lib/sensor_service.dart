@@ -29,6 +29,14 @@ class IMUData {
     this.hasGyroscope = true,
   });
 
+  /// Overall High-G acceleration in g (the length of the X/Y/Z vector), or
+  /// null when the source sent no High-G values.
+  double? get highGMagnitude {
+    final x = hax, y = hay, z = haz;
+    if (x == null || y == null || z == null) return null;
+    return sqrt(x * x + y * y + z * z);
+  }
+
   /// Parses a BLE notification. The BLE firmware sends `ax,ay,az,gx,gy,gz`
   /// with acceleration in m/s² and gyroscope in degrees/second, so the
   /// gyroscope values are converted to radians/second here. It may append
