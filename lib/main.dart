@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'sensor_service.dart';
+import 'settings.dart';
+import 'settings_tab.dart';
 
 void main() {
   runApp(const IMUApp());
@@ -22,10 +24,13 @@ class IMUApp extends StatelessWidget {
 }
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key, this.sensorService});
+  const DashboardScreen({super.key, this.sensorService, this.settings});
 
   /// Replaces the Bluetooth/USB sensor connection. Used by tests.
   final SensorService? sensorService;
+
+  /// Replaces the saved settings. Used by tests.
+  final AppSettings? settings;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -41,17 +46,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _sampleCount = 0;
   static const _historyDuration = Duration(seconds: 10);
 
-  /// High-G acceleration, in g, above which the concussion warning appears.
-  static const _concussionThresholdG = 50.0;
+  late final AppSettings _settings;
 
-  // Strongest impact over the threshold since the warning was last dismissed.
-  // An impact lasts milliseconds, so the warning stays until dismissed.
-  double? _impactPeakG;
-  DateTime? _impactTime;
+  // Strongest impact over the warning level since the warning was last
+  // dismissed. An impact lasts milliseconds, so the warning stays until
+  // dismissed.
+  _Impact? _impact;
+
+  // One impact spans several readings, so vibrate at most once a second.
+  static const _hapticInterval = Duration(seconds: 1);
+  DateTime? _lastHapticTime;
 
   @override
   void initState() {
     super.initState();
+    _settings = widget.settings ?? (AppSettings()..load());
     sensorService = _createSensorService();
     _listenForReadings();
     sensorService.start();
@@ -71,11 +80,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (!mounted) return;
       setState(() {
         final highG = data.highGMagnitude;
-        if (highG != null &&
-            highG > _concussionThresholdG &&
-            highG > (_impactPeakG ?? 0)) {
-          _impactPeakG = highG;
-          _impactTime = now;
+        final thresholdG = _settings.sensitivity.thresholdG;
+        if (highG != null && highG > thresholdG) {
+          if (highG > (_impact?.peakG ?? 0)) {
+            _impact = _Impact(highG, now, thresholdG);
+          }
+          _vibrateForImpact(now);
         }
         _sampleCount++;
         _readings.add(_TimedReading(now, data));
@@ -84,6 +94,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
         );
       });
     });
+  }
+
+  void _vibrateForImpact(DateTime now) {
+    final last = _lastHapticTime;
+    if (last != null && now.difference(last) < _hapticInterval) return;
+    _lastHapticTime = now;
+    unawaited(_settings.playHaptic());
   }
 
   void _changeConnectionMode(_ConnectionMode mode) {
@@ -104,117 +121,145 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void dispose() {
     _readingSubscription?.cancel();
     sensorService.stop();
+    if (widget.settings == null) _settings.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('STEVAL-MKI251A + ESP32 SuperMini 6-DoF Monitor'),
-        actions: [
-          PopupMenuButton<_ConnectionMode>(
-            tooltip: 'Connection type',
-            initialValue: _connectionMode,
-            onSelected: _changeConnectionMode,
-            itemBuilder: (context) => const [
-              PopupMenuItem(
-                value: _ConnectionMode.ble,
-                child: Text('Bluetooth LE'),
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: _buildAppBar(),
+        body: Column(
+          children: [
+            // Above the tabs' content so it shows on both tabs.
+            if (_impact != null) _buildConcussionWarning(context),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _buildLiveTab(context),
+                  SettingsTab(settings: _settings),
+                ],
               ),
-              PopupMenuItem(
-                value: _ConnectionMode.usb,
-                child: Text('USB serial'),
-              ),
-            ],
-            icon: Icon(
-              _connectionMode == _ConnectionMode.ble
-                  ? Icons.bluetooth
-                  : Icons.usb,
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-      body: Column(
-        children: [
-          if (_impactPeakG != null) _buildConcussionWarning(context),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-            child: StreamBuilder<String>(
-              stream: sensorService.statusStream,
-              initialData: sensorService.status,
-              builder: (context, snapshot) => Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.info_outline),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(snapshot.data ?? sensorService.status),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+    );
+  }
+
+  PreferredSizeWidget _buildAppBar() {
+    return AppBar(
+      title: const Text('STEVAL-MKI251A + ESP32 SuperMini 6-DoF Monitor'),
+      actions: [
+        PopupMenuButton<_ConnectionMode>(
+          tooltip: 'Connection type',
+          initialValue: _connectionMode,
+          onSelected: _changeConnectionMode,
+          itemBuilder: (context) => const [
+            PopupMenuItem(
+              value: _ConnectionMode.ble,
+              child: Text('Bluetooth LE'),
             ),
+            PopupMenuItem(
+              value: _ConnectionMode.usb,
+              child: Text('USB serial'),
+            ),
+          ],
+          icon: Icon(
+            _connectionMode == _ConnectionMode.ble
+                ? Icons.bluetooth
+                : Icons.usb,
           ),
-          Expanded(
-            child: _readings.isEmpty
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Text(
-                        'No readings received yet. Check that the ESP32 is connected '
-                        'and sending sensor data.',
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                  )
-                : ListView(
-                    padding: const EdgeInsets.all(16),
-                    children: [
-                      Text(
-                        'Samples received: $_sampleCount  •  '
-                        'Last update: ${_formatTime(_readings.last.time)}',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                      const SizedBox(height: 8),
-                      _buildCard(
-                        'Current acceleration (m/s²)',
-                        'X: ${_readings.last.data.ax.toStringAsFixed(2)}',
-                        'Y: ${_readings.last.data.ay.toStringAsFixed(2)}',
-                        'Z: ${_readings.last.data.az.toStringAsFixed(2)}',
-                        Colors.blue,
-                      ),
-                      if (_readings.last.data.hasGyroscope)
-                        _buildCard(
-                          'Current rotation (rad/s)',
-                          'X: ${_readings.last.data.gx.toStringAsFixed(2)}',
-                          'Y: ${_readings.last.data.gy.toStringAsFixed(2)}',
-                          'Z: ${_readings.last.data.gz.toStringAsFixed(2)}',
-                          Colors.orange,
-                        ),
-                      const SizedBox(height: 12),
-                      _buildChartCard(
-                        'Accelerometer (m/s²)',
-                        acceleration: true,
-                      ),
-                      const SizedBox(height: 12),
-                      if (_readings.last.data.hasGyroscope) ...[
-                        _buildChartCard('Gyroscope (rad/s)'),
-                        const SizedBox(height: 12),
-                      ],
-                      _buildChartCard('High-G accelerometer (g)', highG: true),
-                    ],
-                  ),
-          ),
+        ),
+      ],
+      bottom: const TabBar(
+        tabs: [
+          Tab(text: 'Live sensor output'),
+          Tab(text: 'Settings'),
         ],
       ),
     );
   }
 
+  Widget _buildLiveTab(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+          child: StreamBuilder<String>(
+            stream: sensorService.statusStream,
+            initialData: sensorService.status,
+            builder: (context, snapshot) => Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(snapshot.data ?? sensorService.status),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        Expanded(
+          child: _readings.isEmpty
+              ? const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                      'No readings received yet. Check that the ESP32 is connected '
+                      'and sending sensor data.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                )
+              : ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    Text(
+                      'Samples received: $_sampleCount  •  '
+                      'Last update: ${_formatTime(_readings.last.time)}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                    _buildCard(
+                      'Current acceleration (m/s²)',
+                      'X: ${_readings.last.data.ax.toStringAsFixed(2)}',
+                      'Y: ${_readings.last.data.ay.toStringAsFixed(2)}',
+                      'Z: ${_readings.last.data.az.toStringAsFixed(2)}',
+                      Colors.blue,
+                    ),
+                    if (_readings.last.data.hasGyroscope)
+                      _buildCard(
+                        'Current rotation (rad/s)',
+                        'X: ${_readings.last.data.gx.toStringAsFixed(2)}',
+                        'Y: ${_readings.last.data.gy.toStringAsFixed(2)}',
+                        'Z: ${_readings.last.data.gz.toStringAsFixed(2)}',
+                        Colors.orange,
+                      ),
+                    const SizedBox(height: 12),
+                    _buildChartCard('Accelerometer (m/s²)', acceleration: true),
+                    const SizedBox(height: 12),
+                    if (_readings.last.data.hasGyroscope) ...[
+                      _buildChartCard('Gyroscope (rad/s)'),
+                      const SizedBox(height: 12),
+                    ],
+                    _buildChartCard('High-G accelerometer (g)', highG: true),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildConcussionWarning(BuildContext context) {
+    final impact = _impact!;
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
@@ -239,10 +284,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                     ),
                     Text(
-                      'High-G impact of ${_impactPeakG!.toStringAsFixed(1)} g '
-                      'at ${_formatTime(_impactTime!)} '
+                      'High-G impact of ${impact.peakG.toStringAsFixed(1)} g '
+                      'at ${_formatTime(impact.time)} '
                       '(warning level: '
-                      '${_concussionThresholdG.toStringAsFixed(0)} g)',
+                      '${impact.thresholdG.toStringAsFixed(0)} g)',
                       style: TextStyle(color: scheme.onErrorContainer),
                     ),
                   ],
@@ -251,10 +296,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               IconButton(
                 tooltip: 'Dismiss',
                 icon: Icon(Icons.close, color: scheme.onErrorContainer),
-                onPressed: () => setState(() {
-                  _impactPeakG = null;
-                  _impactTime = null;
-                }),
+                onPressed: () => setState(() => _impact = null),
               ),
             ],
           ),
@@ -385,6 +427,17 @@ class _TimedReading {
   final IMUData data;
 
   const _TimedReading(this.time, this.data);
+}
+
+/// An impact that set off the concussion warning.
+class _Impact {
+  final double peakG;
+  final DateTime time;
+
+  /// The warning level in effect when the impact happened.
+  final double thresholdG;
+
+  const _Impact(this.peakG, this.time, this.thresholdG);
 }
 
 class _SensorChartPainter extends CustomPainter {
