@@ -36,6 +36,24 @@ LowG [g] X:0.01 Y:0.02 Z:0.99 | HighG [g] X:12.5 Y:-30.0 Z:280.0 | Gyro [dps] X:
 Over BLE, High-G values arrive as the optional last three CSV fields described
 above. The ESP32 firmware must initialize and read the LSM6DSV320X dedicated
 High-G accelerometer; the app cannot configure that sensor channel over BLE.
+
+## Tabs, concussion warning, and settings
+
+The app has two tabs:
+
+- **Live sensor output** shows the connection status, current readings, and
+  graphs.
+- **Settings** holds the options below. They are saved between launches.
+
+When the overall High-G acceleration (X, Y, and Z combined) goes above the
+warning level, a "Possible concussion detected!" banner appears on both tabs
+and stays until dismissed. It is a simple threshold, not a medical test.
+
+| Setting | Options | Effect |
+|---|---|---|
+| Haptic feedback | On / off | Vibrates the phone or tablet when the warning triggers. Desktop computers cannot vibrate. |
+| Strength | Light / medium / strong | How hard the vibration is. |
+| Concussion detection sensitivity | Low / medium / high | Warning level of 75 g, 50 g, or 25 g. Higher sensitivity warns at lighter impacts. |
 # app1
 # app1
 # app1
