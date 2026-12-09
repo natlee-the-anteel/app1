@@ -103,14 +103,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
     unawaited(_settings.playHaptic());
   }
 
-  void _changeConnectionMode(_ConnectionMode mode) {
-    if (mode == _connectionMode) return;
+  /// Drops the current connection and starts again: a fresh Bluetooth search,
+  /// or reopening the USB port. With [mode], switches connection type first;
+  /// choosing the current type again simply starts over.
+  void _restartConnection({_ConnectionMode? mode}) {
+    final changed = mode != null && mode != _connectionMode;
     _readingSubscription?.cancel();
     sensorService.stop();
     setState(() {
-      _connectionMode = mode;
-      _readings.clear();
-      _sampleCount = 0;
+      if (changed) {
+        _connectionMode = mode;
+        _readings.clear();
+        _sampleCount = 0;
+      }
       sensorService = _createSensorService();
     });
     _listenForReadings();
@@ -156,7 +161,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         PopupMenuButton<_ConnectionMode>(
           tooltip: 'Connection type',
           initialValue: _connectionMode,
-          onSelected: _changeConnectionMode,
+          onSelected: (mode) => _restartConnection(mode: mode),
           itemBuilder: (context) => const [
             PopupMenuItem(
               value: _ConnectionMode.ble,
@@ -189,17 +194,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
           child: StreamBuilder<String>(
+            // A new connection gets a new builder, so its status shows from
+            // the start instead of the previous connection's last message.
+            key: ValueKey(sensorService),
             stream: sensorService.statusStream,
             initialData: sensorService.status,
             builder: (context, snapshot) => Card(
               child: Padding(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
                 child: Row(
                   children: [
                     const Icon(Icons.info_outline),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(snapshot.data ?? sensorService.status),
+                    ),
+                    IconButton(
+                      tooltip: _connectionMode == _ConnectionMode.ble
+                          ? 'Search again'
+                          : 'Reconnect',
+                      icon: const Icon(Icons.refresh),
+                      onPressed: _restartConnection,
                     ),
                   ],
                 ),
