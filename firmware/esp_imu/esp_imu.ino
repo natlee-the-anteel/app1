@@ -12,6 +12,12 @@
 //
 // The high-g values are the strongest sample since the previous reading, so
 // short impacts are not missed between sends.
+//
+// Power saving: the board goes into deep sleep after 5 minutes with no app
+// connected, or after 5 minutes without movement. While asleep it wakes for a
+// moment every few seconds to check the accelerometer, and starts up fully
+// again once it has been moved. It stays awake while a computer is connected
+// by USB.
 
 #include <SPI.h>
 #include <math.h>
@@ -19,6 +25,8 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include "driver/gpio.h"
+#include "esp_sleep.h"
 
 // The board's built-in USB port (ESP32-C3/S3/C6). Using it by name makes the
 // USB output work whatever "USB CDC On Boot" is set to in Arduino IDE: the
@@ -34,6 +42,20 @@ HWCDC HWCDCSerial;
 
 const uint32_t SEND_INTERVAL_MS = 20;  // 50 readings per second
 
+// ---------- Power saving ----------
+// Deep sleep starts after this long with no app connected...
+const uint32_t NO_APP_TIMEOUT_MS = 5UL * 60UL * 1000UL;
+// ...or after this long without movement, whether or not an app is connected.
+const uint32_t STILL_TIMEOUT_MS = 5UL * 60UL * 1000UL;
+// A change larger than this on any low-g axis counts as movement.
+const float STILL_THRESHOLD_G = 0.05f;
+// While asleep, the board wakes this often to check for movement.
+const uint32_t SLEEP_CHECK_INTERVAL_S = 5;
+// Stay awake while a computer is connected by USB, so USB serial mode and
+// sketch uploads keep working.
+const bool STAY_AWAKE_ON_USB = true;
+
+BLEServer* bleServer = nullptr;
 BLECharacteristic* imuChar = nullptr;
 volatile bool deviceConnected = false;
 bool wasConnected = false;
@@ -44,6 +66,9 @@ class ServerCallbacks : public BLEServerCallbacks {
 };
 
 // ---------- Sensor (LSM6DSV320X over SPI) ----------
+const int SCK_PIN = 4;
+const int MISO_PIN = 5;
+const int MOSI_PIN = 6;
 const int CS_PIN = 7;
 
 const uint8_t WHO_AM_I    = 0x0F;
@@ -53,6 +78,7 @@ const uint8_t CTRL3       = 0x12;
 const uint8_t CTRL6       = 0x15;
 const uint8_t CTRL8       = 0x17;
 const uint8_t OUTX_L_G    = 0x22;   // gyro, then low-g accel
+const uint8_t OUTX_L_A    = 0x28;   // low-g accel
 const uint8_t OUTX_L_A_HG = 0x34;   // high-g accel
 const uint8_t CTRL2_XL_HG = 0x4D;
 const uint8_t CTRL1_XL_HG = 0x4E;
@@ -97,7 +123,7 @@ uint8_t lastWhoAmI = 0;
 void setupSensorBus() {
   pinMode(CS_PIN, OUTPUT);
   digitalWrite(CS_PIN, HIGH);
-  SPI.begin(4, 5, 6, CS_PIN);  // SCK=4, MISO=5, MOSI=6, CS=7
+  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, CS_PIN);
 }
 
 // Returns false when the sensor does not answer, so the caller can retry.
@@ -197,17 +223,150 @@ void sendOverUsb(float ax, float ay, float az,
   }
 }
 
+// ---------- Power saving ----------
+
+// The low-g reading when the board fell asleep, in raw sensor units. RTC
+// memory keeps these through deep sleep.
+RTC_DATA_ATTR bool sleepRefValid = false;
+RTC_DATA_ATTR int16_t sleepRefX = 0;
+RTC_DATA_ATTR int16_t sleepRefY = 0;
+RTC_DATA_ATTR int16_t sleepRefZ = 0;
+
+// On the +/-2 g range one raw unit is 0.000061 g.
+const int32_t STILL_THRESHOLD_RAW = (int32_t)(STILL_THRESHOLD_G / 0.000061f);
+
+uint32_t lastAppSeenMs = 0;
+uint32_t lastMovementMs = 0;
+float stillRefX = 0, stillRefY = 0, stillRefZ = 0;
+
+void readLowGRaw(int16_t& x, int16_t& y, int16_t& z) {
+  uint8_t d[6];
+  readRegisters(OUTX_L_A, d, 6);
+  x = toInt16(d[0], d[1]);
+  y = toInt16(d[2], d[3]);
+  z = toInt16(d[4], d[5]);
+}
+
+// Restarts the no-movement countdown whenever the low-g reading (m/s^2)
+// changes by more than the threshold on any axis.
+void trackMovement(float ax, float ay, float az) {
+  const float threshold = STILL_THRESHOLD_G * STANDARD_GRAVITY;
+  if (fabsf(ax - stillRefX) > threshold ||
+      fabsf(ay - stillRefY) > threshold ||
+      fabsf(az - stillRefZ) > threshold) {
+    stillRefX = ax;
+    stillRefY = ay;
+    stillRefZ = az;
+    lastMovementMs = millis();
+  }
+}
+
+// The sensor keeps running while the ESP32 is off. Holding its bus pins at
+// fixed levels stops noise on floating pins from looking like commands.
+void holdSensorPins() {
+  SPI.end();
+  const int pins[] = {CS_PIN, SCK_PIN, MOSI_PIN};
+  const int levels[] = {HIGH, LOW, LOW};
+  for (int i = 0; i < 3; i++) {
+    pinMode(pins[i], OUTPUT);
+    digitalWrite(pins[i], levels[i]);
+    gpio_hold_en((gpio_num_t)pins[i]);
+  }
+  gpio_deep_sleep_hold_en();
+}
+
+void releaseSensorPins() {
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)CS_PIN);
+  gpio_hold_dis((gpio_num_t)SCK_PIN);
+  gpio_hold_dis((gpio_num_t)MOSI_PIN);
+}
+
+// Deep sleep until the next movement check. This never returns: waking from
+// deep sleep restarts the sketch from setup().
+void sleepUntilNextCheck() {
+  holdSensorPins();
+  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_CHECK_INTERVAL_S * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+// Puts the sensor into its low-power mode and the board into deep sleep.
+void goToSleep(const char* reason) {
+  USB_SERIAL.print("Going to sleep: ");
+  USB_SERIAL.println(reason);
+
+  // Tell the app straight away, rather than leaving it to notice the silence.
+  if (deviceConnected && bleServer != nullptr) {
+    bleServer->disconnect(bleServer->getConnId());
+  }
+  delay(200);
+
+  sleepRefValid = sensorReady;
+  if (sensorReady) {
+    readLowGRaw(sleepRefX, sleepRefY, sleepRefZ);
+    // Only the low-g accelerometer stays on. High-g goes off first, because
+    // it needs the low-g accelerometer at full power.
+    writeRegister(CTRL1_XL_HG, 0x00);  // high-g off
+    writeRegister(CTRL2, 0x00);        // gyro off
+    writeRegister(CTRL1, 0x43);        // low-g: low-power mode 1, 15 Hz
+  }
+  sleepUntilNextCheck();
+}
+
+// Called at the start of every boot. When the board has only woken for a
+// movement check and has not been moved, it goes straight back to sleep
+// without starting Bluetooth.
+void sleepAgainUnlessMoved() {
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) return;
+  // Without a reference or a sensor there is nothing to compare: start up.
+  if (!sleepRefValid || readRegister(WHO_AM_I) != 0x73) return;
+
+  int16_t x, y, z;
+  readLowGRaw(x, y, z);
+  bool moved = abs(x - sleepRefX) > STILL_THRESHOLD_RAW ||
+               abs(y - sleepRefY) > STILL_THRESHOLD_RAW ||
+               abs(z - sleepRefZ) > STILL_THRESHOLD_RAW;
+  if (!moved) sleepUntilNextCheck();
+}
+
+// Starts deep sleep once the board has gone long enough with no app
+// connected or without movement.
+void sleepWhenIdle() {
+  uint32_t now = millis();
+  if (STAY_AWAKE_ON_USB && HWCDC::isPlugged()) {
+    // A computer is connected: both countdowns start afresh.
+    lastAppSeenMs = now;
+    lastMovementMs = now;
+    return;
+  }
+  if (deviceConnected) lastAppSeenMs = now;
+
+  if (now - lastAppSeenMs >= NO_APP_TIMEOUT_MS) {
+    goToSleep("no app connected for 5 minutes.");
+  } else if (sensorReady && now - lastMovementMs >= STILL_TIMEOUT_MS) {
+    goToSleep("no movement for 5 minutes.");
+  }
+}
+
 // ---------- Setup ----------
 void setup() {
+  releaseSensorPins();
+  setupSensorBus();
+  sleepAgainUnlessMoved();  // may go back to sleep and not return
+
   USB_SERIAL.setTxBufferSize(1024);
   USB_SERIAL.begin(115200);
   USB_SERIAL.setTxTimeoutMs(0);  // never wait on USB: skip output instead
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+    USB_SERIAL.println("Woke up: the board was moved.");
+  }
 
   // Bluetooth starts first so the board is always visible to the app, even
   // when the sensor is not answering.
   BLEDevice::init("ESP32");  // short name so the 128-bit UUID fits in the ad
   BLEDevice::setMTU(185);    // room for the 9-value record (~70 bytes)
   BLEServer* server = BLEDevice::createServer();
+  bleServer = server;
   server->setCallbacks(new ServerCallbacks());
 
   BLEService* service = server->createService(SERVICE_UUID);
@@ -224,8 +383,9 @@ void setup() {
   BLEDevice::startAdvertising();
   USB_SERIAL.println("Advertising - open the app to connect.");
 
-  setupSensorBus();
   sensorReady = setupSensor();
+  lastAppSeenMs = millis();
+  lastMovementMs = millis();
 }
 
 // ---------- Main loop ----------
@@ -243,6 +403,7 @@ void loop() {
 
     float ax, ay, az, gx, gy, gz;
     readImu(ax, ay, az, gx, gy, gz);
+    trackMovement(ax, ay, az);
 
     if (deviceConnected) {
       // ax,ay,az (m/s^2), gx,gy,gz (dps), hax,hay,haz (g)
@@ -264,4 +425,6 @@ void loop() {
     USB_SERIAL.println("Disconnected - advertising again.");
   }
   wasConnected = deviceConnected;
+
+  sleepWhenIdle();
 }
