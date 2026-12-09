@@ -4,8 +4,11 @@ import 'dart:io' show Platform;
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_libserialport/flutter_libserialport.dart';
+
+import 'connection_keeper.dart';
 
 // 6-DOF IMU Data Model
 class IMUData {
@@ -44,7 +47,10 @@ class IMUData {
   static IMUData? tryParseEsp32BleCsv(String input) {
     final parts = input.trim().split(',');
     if (parts.length >= 6) {
-      final values = parts.take(9).map((p) => double.tryParse(p.trim())).toList();
+      final values = parts
+          .take(9)
+          .map((p) => double.tryParse(p.trim()))
+          .toList();
       bool valid(double? value) => value != null && value.isFinite;
       if (values.take(6).every(valid)) {
         const degreesToRadians = pi / 180;
@@ -279,6 +285,21 @@ class RealSensorService implements SensorService {
 
   @override
   void start() {
+    try {
+      _open();
+    } catch (error) {
+      debugPrint('[USB serial] $error');
+      // The serial library has no iOS version, so loading it fails there with
+      // one of these two errors.
+      _setStatus(
+        error is ArgumentError || error is UnsupportedError
+            ? 'USB serial is not available on this device. Use Bluetooth LE.'
+            : 'USB serial error: $error',
+      );
+    }
+  }
+
+  void _open() {
     _setStatus('Searching for an ESP32 USB serial port...');
     final target = portAddress.isNotEmpty
         ? formatPortPath(portAddress)
@@ -288,7 +309,8 @@ class RealSensorService implements SensorService {
       final ports = SerialPort.availablePorts;
       _setStatus(
         ports.isEmpty
-            ? 'No serial ports found. Connect the ESP32 by USB and restart the app.'
+            ? 'No serial ports found. Connect the ESP32 by USB, then use '
+                  'Reconnect.'
             : 'No likely ESP32 port found. Available ports: ${ports.join(', ')}',
       );
       return;
@@ -358,24 +380,38 @@ class RealSensorService implements SensorService {
 
 // Bluetooth LE Implementation
 //
-// Scans for the ESP32 advertising [serviceUuid], connects, and subscribes to
-// notifications on [characteristicUuid]. Each notification (or each
-// newline-terminated line, if the firmware sends newlines) should be
-// `ax,ay,az,gx,gy,gz` — see README.md.
+// Searches for the ESP32 advertising [serviceUuid] for up to
+// [searchDuration], connects, and subscribes to notifications on
+// [characteristicUuid]. If the connection is lost it searches again, for the
+// same length of time. Each notification (or each newline-terminated line, if
+// the firmware sends newlines) should be `ax,ay,az,gx,gy,gz` — see README.md.
 class BleSensorService implements SensorService {
   static final serviceUuid = Guid('4fafc201-1fb5-459e-8fcc-c5c9c331914b');
   static final characteristicUuid = Guid(
     'beb5483e-36e1-4688-b7f5-ea07361b26a8',
   );
-  static const _scanTimeout = Duration(seconds: 15);
+
+  /// How long the app searches at startup and after a lost connection.
+  static const searchDuration = Duration(minutes: 5);
 
   final _controller = StreamController<IMUData>.broadcast();
   final _statusController = StreamController<String>.broadcast();
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   BluetoothDevice? _device;
+  Completer<BluetoothDevice?>? _scanResult;
   String _buffer = '';
   bool _stopped = false;
   String _status = 'Waiting to connect to the ESP32 over Bluetooth LE...';
+
+  late final _keeper = ConnectionKeeper<BluetoothDevice>(
+    scan: _scan,
+    cancelScan: _cancelScan,
+    connect: _connectTo,
+    untilDisconnected: _untilDisconnected,
+    disconnect: _disconnectQuietly,
+    onStatus: _setSearchStatus,
+    searchDuration: searchDuration,
+  );
 
   @override
   Stream<IMUData> get stream => _controller.stream;
@@ -388,6 +424,9 @@ class BleSensorService implements SensorService {
 
   void _setStatus(String value) {
     if (_stopped) return;
+    // Each change also goes to the console, to help diagnose connection
+    // problems from `flutter run` output.
+    if (value != _status) debugPrint('[Bluetooth] $value');
     _status = value;
     _statusController.add(value);
   }
@@ -395,90 +434,116 @@ class BleSensorService implements SensorService {
   @override
   void start() {
     _stopped = false;
-    unawaited(_connect());
+    unawaited(_run());
   }
 
-  Future<void> _connect() async {
+  Future<void> _run() async {
     try {
       if (!await FlutterBluePlus.isSupported) {
         _setStatus('Bluetooth LE is not supported on this device.');
         return;
       }
+      await _keeper.run();
+    } catch (e) {
+      _setStatus('Bluetooth error: $e');
+    }
+  }
 
-      _setStatus('Waiting for Bluetooth to turn on...');
-      try {
-        await FlutterBluePlus.adapterState
-            .firstWhere((s) => s == BluetoothAdapterState.on)
-            .timeout(const Duration(seconds: 10));
-      } on TimeoutException {
-        _setStatus(
-          'Bluetooth is off or unavailable. Turn it on, then reselect '
-          'Bluetooth LE from the connection menu.',
-        );
-        return;
-      }
-      if (_stopped) return;
+  /// Scans until the ESP32 is seen, or until [_cancelScan] is called.
+  Future<BluetoothDevice?> _scan() async {
+    final result = Completer<BluetoothDevice?>();
+    _scanResult = result;
+    StreamSubscription<List<ScanResult>>? scanSub;
+    try {
+      if (!await _bluetoothIsOn(result)) return null;
 
-      _setStatus('Scanning for the ESP32...');
-      final found = Completer<BluetoothDevice>();
-      final scanSub = FlutterBluePlus.onScanResults.listen((results) {
-        if (found.isCompleted) return;
-        // Check the advertised services here too: the Windows plugin ignores
-        // the withServices filter and reports every nearby device.
-        for (final result in results) {
-          if (result.advertisementData.serviceUuids.contains(serviceUuid)) {
-            found.complete(result.device);
-            return;
+      scanSub = FlutterBluePlus.onScanResults.listen(
+        (results) {
+          if (result.isCompleted) return;
+          // Check the advertised services here too: the Windows plugin
+          // ignores the withServices filter and reports every nearby device.
+          for (final found in results) {
+            if (found.advertisementData.serviceUuids.contains(serviceUuid)) {
+              result.complete(found.device);
+              return;
+            }
           }
-        }
-      });
-      _subscriptions.add(scanSub);
-      await FlutterBluePlus.startScan(
-        withServices: [serviceUuid],
-        timeout: _scanTimeout,
+        },
+        // A scan the system refuses (Android does this when scans start too
+        // often) reports an error and finds nothing. The next fresh scan,
+        // a few seconds later, takes over.
+        onError: (Object error) => debugPrint('[Bluetooth] Scan error: $error'),
       );
-
-      final BluetoothDevice device;
+      // No timeout here: the search window ends the scan through _cancelScan.
+      await FlutterBluePlus.startScan(withServices: [serviceUuid]);
+      return await result.future;
+    } finally {
+      await scanSub?.cancel();
       try {
-        device = await found.future.timeout(_scanTimeout);
-      } on TimeoutException {
-        _setStatus(
-          'No ESP32 found advertising service $serviceUuid. Check that it is '
-          'powered on and nearby, then reselect Bluetooth LE.',
-        );
-        return;
-      } finally {
-        await scanSub.cancel();
-        _subscriptions.remove(scanSub);
         await FlutterBluePlus.stopScan();
+      } catch (_) {
+        // Nothing to stop.
       }
-      if (_stopped) return;
+      if (identical(_scanResult, result)) _scanResult = null;
+    }
+  }
 
-      _device = device;
-      final name = device.platformName.isNotEmpty
-          ? device.platformName
-          : device.remoteId.str;
+  void _cancelScan() {
+    final result = _scanResult;
+    if (result != null && !result.isCompleted) result.complete(null);
+  }
+
+  /// Waits for Bluetooth to be switched on, since a scan cannot start while
+  /// it is off. Returns false if the scan was cancelled first.
+  Future<bool> _bluetoothIsOn(Completer<BluetoothDevice?> scan) async {
+    final on = Completer<void>();
+    final adapterSub = FlutterBluePlus.adapterState.listen((state) {
+      if (state == BluetoothAdapterState.on && !on.isCompleted) on.complete();
+    }, onError: (Object _) {});
+    // Only say so if it stays off: at startup the state is briefly unknown,
+    // and on Apple devices it stays that way until Bluetooth access is allowed.
+    final offNotice = Timer(const Duration(seconds: 3), () {
+      _setStatus(_bluetoothOffStatus);
+    });
+    try {
+      await Future.any<void>([on.future, scan.future]);
+    } finally {
+      offNotice.cancel();
+      await adapterSub.cancel();
+    }
+    if (scan.isCompleted) return false;
+    // Bluetooth is on: put the search message back if the notice replaced it.
+    if (_status == _bluetoothOffStatus) _setStatus(_searchStatus);
+    return true;
+  }
+
+  static const _bluetoothOffStatus =
+      'Bluetooth is off or not allowed for this app. Turn it on to search.';
+
+  // The search's own latest message, restored once Bluetooth is back on.
+  String _searchStatus = '';
+
+  void _setSearchStatus(String value) {
+    _searchStatus = value;
+    _setStatus(value);
+  }
+
+  /// Connects to [device] and starts its readings. Returns null on success,
+  /// or a sentence saying what went wrong.
+  Future<String?> _connectTo(BluetoothDevice device) async {
+    final name = device.platformName.isNotEmpty
+        ? device.platformName
+        : device.remoteId.str;
+    _device = device;
+    _buffer = '';
+    try {
       _setStatus('Connecting to $name...');
-
-      final connectionSub = device.connectionState.listen((state) {
-        if (state == BluetoothConnectionState.disconnected &&
-            _status.startsWith('Receiving')) {
-          _setStatus(
-            'Disconnected from $name. Reselect Bluetooth LE to reconnect.',
-          );
-        }
-      });
-      _subscriptions.add(connectionSub);
-
       // Personal / nonprofit / educational license tier (see README.md).
       await device.connect(
         license: License.nonprofit,
         timeout: const Duration(seconds: 15),
       );
-      if (_stopped) {
-        await device.disconnect();
-        return;
-      }
+      if (_stopped) return 'The search was stopped.';
 
       _setStatus('Connected to $name; discovering services...');
       final services = await device.discoverServices();
@@ -490,14 +555,15 @@ class BleSensorService implements SensorService {
         }
       }
       if (characteristic == null) {
-        _setStatus(
-          'Connected to $name, but it has no sensor characteristic '
-          '$characteristicUuid.',
-        );
-        await device.disconnect();
-        return;
+        await _disconnectQuietly(device);
+        return 'Connected to $name, but it has no sensor characteristic '
+            '$characteristicUuid.';
       }
 
+      for (final sub in _subscriptions) {
+        unawaited(sub.cancel());
+      }
+      _subscriptions.clear();
       final valueSub = characteristic.onValueReceived.listen(
         (value) => _handleValue(value, name),
       );
@@ -505,12 +571,35 @@ class BleSensorService implements SensorService {
       _subscriptions.add(valueSub);
       await characteristic.setNotifyValue(true);
       _setStatus('Connected to $name; waiting for sensor data...');
+      return null;
     } catch (e) {
-      _setStatus('Bluetooth error: $e');
+      await _disconnectQuietly(device);
+      final detail = e is FlutterBluePlusException
+          ? (e.description ?? '$e')
+          : '$e';
+      return 'Could not connect to $name ($detail).';
+    }
+  }
+
+  Future<void> _untilDisconnected(BluetoothDevice device) async {
+    await device.connectionState.firstWhere(
+      (state) => state == BluetoothConnectionState.disconnected,
+      orElse: () => BluetoothConnectionState.disconnected,
+    );
+    _buffer = '';
+  }
+
+  Future<void> _disconnectQuietly(BluetoothDevice device) async {
+    try {
+      await device.disconnect();
+    } catch (_) {
+      // Already disconnected.
     }
   }
 
   void _handleValue(List<int> value, String name) {
+    // Anything from the ESP32 shows the connection is alive.
+    _keeper.noteActivity();
     final text = utf8.decode(value, allowMalformed: true);
 
     // Firmware without newlines sends one complete record per notification.
@@ -549,6 +638,7 @@ class BleSensorService implements SensorService {
   @override
   void stop() {
     _stopped = true;
+    _keeper.stop();
     for (final sub in _subscriptions) {
       sub.cancel();
     }

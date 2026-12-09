@@ -21,11 +21,14 @@ class _FakeSensorService implements SensorService {
   @override
   String get status => 'Fake sensor';
 
-  @override
-  void start() {}
+  int starts = 0;
+  int stops = 0;
 
   @override
-  void stop() {}
+  void start() => starts++;
+
+  @override
+  void stop() => stops++;
 }
 
 IMUData _reading({required double highGZ}) => IMUData(
@@ -73,6 +76,42 @@ void main() {
     );
     return calls;
   }
+
+  testWidgets('Search again drops the connection and starts a new search', (
+    tester,
+  ) async {
+    await pumpDashboard(tester);
+    expect((service.starts, service.stops), (1, 0));
+
+    // Readings on screen stay there while the app searches again.
+    service.readings.add(_reading(highGZ: 1));
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Search again'));
+    await tester.pump();
+
+    expect((service.starts, service.stops), (2, 1));
+    expect(find.textContaining('Samples received: 1'), findsOneWidget);
+
+    // Readings from the new connection are shown.
+    service.readings.add(_reading(highGZ: 1));
+    await tester.pump();
+    expect(find.textContaining('Samples received: 2'), findsOneWidget);
+  });
+
+  testWidgets(
+    'choosing the current connection type again also searches again',
+    (tester) async {
+      await pumpDashboard(tester);
+
+      await tester.tap(find.byTooltip('Connection type'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bluetooth LE').last);
+      await tester.pumpAndSettle();
+
+      expect((service.starts, service.stops), (2, 1));
+    },
+  );
 
   testWidgets(
     'warns above 50 g of High-G and keeps the warning until dismissed',

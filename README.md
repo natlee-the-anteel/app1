@@ -54,6 +54,42 @@ and stays until dismissed. It is a simple threshold, not a medical test.
 | Haptic feedback | On / off | Vibrates the phone or tablet when the warning triggers. Desktop computers cannot vibrate. |
 | Strength | Light / medium / strong | How hard the vibration is. |
 | Concussion detection sensitivity | Low / medium / high | Warning level of 75 g, 50 g, or 25 g. Higher sensitivity warns at lighter impacts. |
+
+## Connecting, reconnecting, and sleep
+
+**The app** searches for the ESP32 over Bluetooth for up to 5 minutes when it
+opens, and again for 5 minutes whenever the connection is lost. A failed
+connection attempt does not end the search. After 5 minutes with nothing
+connected it stops; the refresh button on the status line (**Search again**)
+starts a new search, as does choosing the connection type again.
+
+While searching, the app starts a fresh scan every 15 seconds rather than
+leaving one scan running. It treats the connection as lost when the system
+reports it, or when the ESP32 has sent nothing for about 7 seconds, and
+disconnects cleanly before searching again. Each status change is also printed
+to the `flutter run` console, prefixed with `[Bluetooth]`.
+
+USB serial needs a computer: the serial library has no iOS version, and phones
+generally do not let apps open serial ports. On those devices the app says so
+and Bluetooth LE is the way to connect.
+
+**The board** saves power with deep sleep. It goes to sleep after:
+
+- 5 minutes with no app connected, or
+- 5 minutes without movement (no change above 0.05 g on any low-g axis),
+  whether or not an app is connected.
+
+While asleep, the board wakes for a moment every 5 seconds, checks the low-g
+accelerometer, and starts up fully only if it has been moved since it fell
+asleep. Bluetooth is off during sleep, so the app sees the connection drop and
+searches for the board again.
+
+The board stays awake while a computer is connected by USB, so USB serial mode
+and sketch uploads keep working. If the board is asleep when you want to upload
+a sketch, move it to wake it, or hold **BOOT** while plugging it in.
+
+The times and the movement threshold are the constants under "Power saving" at
+the top of [`firmware/esp_imu/esp_imu.ino`](firmware/esp_imu/esp_imu.ino).
 # app1
 # app1
 # app1
